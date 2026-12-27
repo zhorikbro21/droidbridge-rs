@@ -60,10 +60,10 @@ Source: "{#SrcScrcpy}\adb.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcScrcpy}\SDL3.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcScrcpy}\AdbWinApi.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcScrcpy}\AdbWinUsbApi.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SrcScrcpy}\avcodec-62.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SrcScrcpy}\avformat-62.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SrcScrcpy}\avutil-60.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SrcScrcpy}\swresample-6.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcScrcpy}\avcodec-63.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcScrcpy}\avformat-63.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcScrcpy}\avutil-61.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcScrcpy}\swresample-7.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcScrcpy}\libusb-1.0.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcScrcpy}\scrcpy-server"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DocsDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
