@@ -27,6 +27,7 @@ static EXIT: AtomicBool = AtomicBool::new(false);
 
 const ID_CONNECT: &str = "connect";
 const ID_MIRROR: &str = "mirror";
+const ID_CALL_OPERATOR: &str = "call_operator";
 const ID_PAIR: &str = "pair";
 const ID_SETTINGS: &str = "settings";
 const ID_OPEN_LOG: &str = "open_log";
@@ -38,6 +39,7 @@ pub fn run(cfg: Config) -> anyhow::Result<()> {
 
     let connect = MenuItem::with_id(ID_CONNECT, "Connect now", true, None);
     let mirror = MenuItem::with_id(ID_MIRROR, "Mirror", true, None);
+    let operator = MenuItem::with_id(ID_CALL_OPERATOR, "Оператор звонков…", true, None);
     // dialogs run in a separate process (--pair / --settings)
     let pair = MenuItem::with_id(ID_PAIR, "Pair device...", true, None);
     let settings = MenuItem::with_id(ID_SETTINGS, "Settings...", true, None);
@@ -48,6 +50,7 @@ pub fn run(cfg: Config) -> anyhow::Result<()> {
     menu.append_items(&[
         &connect,
         &mirror,
+        &operator,
         &PredefinedMenuItem::separator(),
         &pair,
         &settings,
@@ -139,6 +142,48 @@ pub fn run(cfg: Config) -> anyhow::Result<()> {
         });
     }
 
+    // Background auto-discovery: while nothing is connected, quietly
+    // sweep mDNS + the port cache every 30 s and reconnect a phone that
+    // changed network paths (new Wi-Fi, hotspot, fresh adb port). The
+    // full port scan stays exclusive to explicit Connect/Mirror — the
+    // background tier must stay cheap. The mirror watcher picks the
+    // newly connected phone up within its next 10 s tick.
+    {
+        let cfg = cfg.clone();
+        let tip_tx = tip_tx.clone();
+        thread::spawn(move || {
+            loop {
+                if EXIT.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(30));
+                if EXIT.load(Ordering::Relaxed) {
+                    return;
+                }
+                let cfg = match Config::load() {
+                    Ok(c) => c,
+                    Err(_) => cfg.clone(),
+                };
+                if !cfg.auto_discovery {
+                    continue;
+                }
+                let Some(adb_path) = adb::resolve_adb(&cfg) else {
+                    continue;
+                };
+                if let Ok(Some((serial, ep))) = adb::discover_and_connect(&adb_path, &cfg) {
+                    log::write(&format!(
+                        "auto-discovery: connected {serial} via {}:{}",
+                        ep.host, ep.port
+                    ));
+                    let _ = tip_tx.send(format!("droidbridge-rs — auto-connected: {serial}"));
+                    unsafe {
+                        PostThreadMessageW(main_thread_id, WM_APP, 0, 0);
+                    }
+                }
+            }
+        });
+    }
+
     log::write("tray started");
     // first-run convenience: nothing configured yet — open Settings
     if cfg.device_host.is_empty() {
@@ -177,6 +222,7 @@ fn drain_events(
         match ev.id().as_ref() {
             ID_CONNECT => spawn_action(cfg.clone(), tip_tx.clone(), main_thread_id, false),
             ID_MIRROR => spawn_action(cfg.clone(), tip_tx.clone(), main_thread_id, true),
+            ID_CALL_OPERATOR => launch_dialog("--call-operator"),
             ID_PAIR => launch_dialog("--pair"),
             ID_SETTINGS => launch_dialog("--settings"),
             ID_OPEN_LOG => open_log(),
@@ -230,7 +276,17 @@ fn do_connect(cfg: &Config, mirror: bool) -> anyhow::Result<Option<String>> {
 
 fn launch_dialog(flag: &str) {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).arg(flag).spawn();
+        let mut cmd = Command::new(exe);
+        cmd.arg(flag);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // debug builds are console-subsystem: without this flag every
+            // tray dialog spawns a visible console with the service log
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = cmd.spawn();
     }
 }
 

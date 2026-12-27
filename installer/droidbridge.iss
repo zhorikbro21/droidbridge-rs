@@ -1,9 +1,14 @@
 ; Inno Setup script for DroidBridge (droidbridge-rs)
-; Build: ISCC.exe droidbridge.iss
+; First run stage-call-operator.ps1 with full Windows Python 3.13, JDK and Android SDK.
+; Then run ISCC.exe droidbridge.iss. /DOperatorDir overrides the staged sidecar.
 ; Bundles: droidbridge_rs.exe + adb + scrcpy (all runtime deps)
 
 #define MyAppName "DroidBridge"
+; Release CI passes /DMyAppVersion from the tag (v-prefixed stripped).
+; Local manual builds default below — bump before tagging a release.
+#ifndef MyAppVersion
 #define MyAppVersion "0.1.2"
+#endif
 #define MyAppExe "droidbridge_rs.exe"
 
 ; paths are overridable from the command line: ISCC /DSrcExe=... etc.
@@ -11,13 +16,16 @@
 #define SrcExe "C:\Users\MasterXP\Documents\droidbridge-rs\target\release"
 #endif
 #ifndef SrcScrcpy
-#define SrcScrcpy "C:\Soft\android\scrcpy-win64-v4.0"
+#define SrcScrcpy "C:\Soft\android\scrcpy-win64-v5.2"
 #endif
 #ifndef DocsDir
 #define DocsDir "C:\Users\MasterXP\Documents\droidbridge-rs"
 #endif
 #ifndef OutputDir
 #define OutputDir "C:\Soft\android\PC_bridge"
+#endif
+#ifndef OperatorDir
+#define OperatorDir DocsDir + "\target\operator-package\call_operator"
 #endif
 
 [Setup]
@@ -46,6 +54,7 @@ Name: "desktopicon"; Description: "Desktop shortcut"; GroupDescription: "Additio
 
 [Files]
 Source: "{#SrcExe}\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#OperatorDir}\*"; DestDir: "{app}\call_operator"; Flags: ignoreversion recursesubdirs
 Source: "{#SrcScrcpy}\scrcpy.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcScrcpy}\adb.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcScrcpy}\SDL3.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -70,6 +79,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Icons]
 Name: "{group}\DroidBridge"; Filename: "{app}\{#MyAppExe}"
 Name: "{group}\DroidBridge Settings"; Filename: "{app}\{#MyAppExe}"; Parameters: "--settings"
+Name: "{group}\DroidBridge — Голосовой оператор"; Filename: "{app}\{#MyAppExe}"; Parameters: "--call-operator"
 Name: "{autodesktop}\DroidBridge"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
 
 [Run]

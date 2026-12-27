@@ -1,7 +1,14 @@
 //! droidbridge-rs: auto-connect ADB over Wi-Fi when the phone comes back.
 
+// GUI-subsystem binary in release builds: no console window ever flashes
+// (tray autostart, the BT scheduled task, Pair/Settings dialogs spawned
+// by the tray). Debug builds and `cargo test` stay console so CLI
+// output remains visible during development.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod adb;
 mod bt;
+mod call_operator;
 mod config;
 mod gui;
 mod installer;
@@ -49,6 +56,9 @@ struct Cli {
     /// Open the settings dialog (own process, launched by the tray)
     #[arg(long)]
     settings: bool,
+    /// Open the call operator for an already connected phone
+    #[arg(long)]
+    call_operator: bool,
     /// Register the Bluetooth auto-connect scheduled task for this exe
     #[arg(long)]
     install: bool,
@@ -59,8 +69,13 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = Config::load_or_create()?;
 
+    if cli.call_operator {
+        return Config::load_or_create()
+            .and_then(|cfg| call_operator::launch(&cfg))
+            .inspect_err(call_operator::show_error);
+    }
+    let cfg = Config::load_or_create()?;
     if cli.pair {
         return gui::run_pair();
     }

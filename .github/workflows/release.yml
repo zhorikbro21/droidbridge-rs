@@ -24,6 +24,19 @@ jobs:
       - name: Build (release)
         run: cargo build --release --verbose
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          architecture: x64
+
+      - name: Stage call operator and Android helper
+        shell: pwsh
+        run: |
+          $sdkmanager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
+          & $sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+          if ($LASTEXITCODE) { throw "Android SDK setup failed" }
+          ./installer/stage-call-operator.ps1
+
       - name: Compute SHA256
         shell: pwsh
         run: |
@@ -33,13 +46,14 @@ jobs:
       - name: Assemble portable zip (exe + adb + scrcpy)
         shell: pwsh
         run: |
-          curl.exe -sL -o scrcpy.zip https://github.com/Genymobile/scrcpy/releases/download/v4.0/scrcpy-win64-v4.0.zip
+          curl.exe -sL -o scrcpy.zip https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-win64-v5.2.zip
           Expand-Archive scrcpy.zip -DestinationPath scrcpy
           $stage = "portable"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/droidbridge_rs.exe $stage/
           $src = (Get-ChildItem -Recurse -Filter scrcpy.exe scrcpy | Select-Object -First 1).DirectoryName
           Copy-Item "$src/*" $stage/
+          Copy-Item -Recurse -LiteralPath target/operator-package/call_operator -Destination $stage
           Compress-Archive -Path "$stage/*" -DestinationPath droidbridge-portable-windows-x64.zip -Force
           Get-ChildItem droidbridge-portable-windows-x64.zip | Select-Object Name, Length
 
@@ -53,7 +67,8 @@ jobs:
           }
           if (-not (Test-Path $iscc)) { $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" }
           $ws = (Get-Location).Path
-          & $iscc "/DSrcExe=$ws\target\release" "/DSrcScrcpy=$(Get-Content scrcpy_dir.txt)" "/DDocsDir=$ws" "/DOutputDir=$ws\installer" "installer\droidbridge.iss"
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          & $iscc "/DSrcExe=$ws\target\release" "/DSrcScrcpy=$(Get-Content scrcpy_dir.txt)" "/DDocsDir=$ws" "/DOutputDir=$ws\installer" "/DMyAppVersion=$ver" "installer\droidbridge.iss"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

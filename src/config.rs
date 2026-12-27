@@ -31,6 +31,9 @@ pub struct Config {
     pub bt_trigger_enabled: bool,
     /// Launch scrcpy automatically after every connect.
     pub scrcpy_on_connect: bool,
+    /// Background auto-discovery by the tray: when nothing is connected,
+    /// quietly re-find the phone via mDNS + port cache every 30 s.
+    pub auto_discovery: bool,
 }
 
 impl Default for Config {
@@ -45,6 +48,7 @@ impl Default for Config {
             wait_for_wifi_seconds: 300,
             bt_trigger_enabled: true,
             scrcpy_on_connect: false,
+            auto_discovery: true,
         }
     }
 }
@@ -106,6 +110,7 @@ mod tests {
             "waitForWifiSeconds",
             "btTriggerEnabled",
             "scrcpyOnConnect",
+            "autoDiscovery",
         ] {
             assert!(json.get(key).is_some(), "missing PS key: {key}");
         }
@@ -114,6 +119,7 @@ mod tests {
         assert_eq!(json["waitForWifiSeconds"], 300);
         assert_eq!(json["btTriggerEnabled"], true);
         assert_eq!(json["scrcpyOnConnect"], false);
+        assert_eq!(json["autoDiscovery"], true);
     }
 
     #[test]
@@ -127,7 +133,8 @@ mod tests {
             "portMax": 60999,
             "waitForWifiSeconds": 300,
             "btTriggerEnabled": true,
-            "scrcpyOnConnect": false
+            "scrcpyOnConnect": false,
+            "autoDiscovery": false
         }"#;
         let cfg: Config = serde_json::from_str(raw).unwrap();
         assert_eq!(cfg.adb_path, "C:/bin/adb.exe");
@@ -135,6 +142,7 @@ mod tests {
         assert_eq!(cfg.device_bt_mac, "AABBCCDDEEFF");
         assert_eq!(cfg.port_min, 32768);
         assert_eq!(cfg.port_max, 60999);
+        assert!(!cfg.auto_discovery);
     }
 
     #[test]
@@ -144,5 +152,6 @@ mod tests {
         assert_eq!(cfg.port_max, 60999);
         assert_eq!(cfg.wait_for_wifi_seconds, 300);
         assert!(cfg.bt_trigger_enabled);
+        assert!(cfg.auto_discovery);
     }
 }

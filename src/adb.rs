@@ -18,6 +18,26 @@ pub struct Endpoint {
     pub port: u16,
 }
 
+/// Which adb mDNS service a discovery result advertises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ServiceKind {
+    /// `_adb-tls-pairing` — the phone shows a pairing code right now.
+    Pairing,
+    /// `_adb-tls-connect` — wireless debugging on, connectable directly.
+    Connect,
+}
+
+/// One discovery result from either the adb mDNS backend or the
+/// native mdns-sd browse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredService {
+    pub kind: ServiceKind,
+    /// Instance name (`adb-<id>`), for telling multiple phones apart.
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceState {
     Device,
@@ -57,19 +77,29 @@ pub fn connected_device(adb: &Path) -> Result<Option<String>> {
         .map(|(serial, _)| serial))
 }
 
-/// Extract all `_adb-tls-connect` endpoints from `adb mdns services`
-/// output. Deliberately not filtered by deviceHost: the phone may
-/// advertise on a hotspot IP while the config names its tailnet IP.
-pub fn parse_mdns_endpoints(out: &str) -> Vec<Endpoint> {
+/// Parse all `_adb-tls-*` services from `adb mdns services` output.
+/// Deliberately not filtered by deviceHost: the phone may advertise on
+/// a hotspot IP while the config names its tailnet IP.
+pub fn parse_mdns_services(out: &str) -> Vec<DiscoveredService> {
     out.lines()
-        .filter(|l| l.contains("_adb-tls-connect"))
         .filter_map(|l| {
+            let kind = if l.contains("_adb-tls-connect") {
+                ServiceKind::Connect
+            } else if l.contains("_adb-tls-pairing") {
+                ServiceKind::Pairing
+            } else {
+                return None;
+            };
+            let mut cols = l.split_whitespace();
+            let name = cols.next()?.to_string();
             // last token looks like 10.0.0.5:12345
-            let tail = l.split_whitespace().last()?;
+            let tail = cols.last()?;
             let (host, port) = tail.rsplit_once(':')?;
             let port: u16 = port.parse().ok()?;
             host.parse::<std::net::IpAddr>().ok()?;
-            Some(Endpoint {
+            Some(DiscoveredService {
+                kind,
+                name,
                 host: host.to_string(),
                 port,
             })
@@ -77,36 +107,109 @@ pub fn parse_mdns_endpoints(out: &str) -> Vec<Endpoint> {
         .collect()
 }
 
-/// Endpoints via the local mdns-sd daemon (fallback when the adb mDNS
-/// backend is unhealthy). Bounded by `deadline`; unfiltered by IP for
-/// the same reason as [`parse_mdns_endpoints`].
-pub fn native_mdns_endpoints(deadline: Duration) -> Vec<Endpoint> {
+/// Extract all `_adb-tls-connect` endpoints from `adb mdns services`
+/// output (see [`parse_mdns_services`]).
+pub fn parse_mdns_endpoints(out: &str) -> Vec<Endpoint> {
+    parse_mdns_services(out)
+        .into_iter()
+        .filter(|s| s.kind == ServiceKind::Connect)
+        .map(|s| Endpoint {
+            host: s.host,
+            port: s.port,
+        })
+        .collect()
+}
+
+/// All adb services visible via the local mdns-sd daemon — both
+/// `_adb-tls-connect` and `_adb-tls-pairing` — bounded by `deadline`.
+/// The adb mDNS backend is unhealthy on many Windows setups, so this
+/// native browse is the reliable source. Two browses share one daemon;
+/// the receivers are drained in turn.
+pub fn native_mdns_browse(deadline: Duration) -> Vec<DiscoveredService> {
     let mut found = Vec::new();
     let Ok(daemon) = mdns_sd::ServiceDaemon::new() else {
         return found;
     };
-    let Ok(receiver) = daemon.browse("_adb-tls-connect._tcp.local.") else {
+    let rx_connect = daemon.browse("_adb-tls-connect._tcp.local.");
+    let rx_pairing = daemon.browse("_adb-tls-pairing._tcp.local.");
+    if rx_connect.is_err() && rx_pairing.is_err() {
+        let _ = daemon.shutdown();
         return found;
-    };
+    }
     let deadline = std::time::Instant::now() + deadline;
-    while let Ok(event) = receiver.recv_deadline(deadline) {
-        match event {
-            mdns_sd::ServiceEvent::ServiceResolved(info) => {
-                // Prefer usable IPv4 addresses; skip link-local ones.
-                for addr in info.get_addresses_v4() {
-                    if !addr.is_link_local() {
-                        found.push(Endpoint {
-                            host: addr.to_string(),
-                            port: info.get_port(),
-                        });
-                    }
-                }
+    while std::time::Instant::now() < deadline {
+        let slice = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_millis(200));
+        for rx in [&rx_connect, &rx_pairing] {
+            let Ok(rx) = rx else { continue };
+            // a closed channel just yields Err immediately: nothing left
+            if let Ok(event) = rx.recv_timeout(slice) {
+                push_resolved(event, &mut found);
             }
-            mdns_sd::ServiceEvent::SearchStopped(_) => break,
-            _ => {}
         }
     }
     let _ = daemon.shutdown();
+    found
+}
+
+/// Fold one resolved mDNS event into `found`, keeping usable IPv4
+/// addresses only (link-local skipped).
+fn push_resolved(event: mdns_sd::ServiceEvent, found: &mut Vec<DiscoveredService>) {
+    if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
+        let kind = if info.get_fullname().contains("_adb-tls-pairing") {
+            ServiceKind::Pairing
+        } else {
+            ServiceKind::Connect
+        };
+        for addr in info.get_addresses_v4() {
+            if !addr.is_link_local() {
+                found.push(DiscoveredService {
+                    kind,
+                    name: info
+                        .get_fullname()
+                        .split('.')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                    host: addr.to_string(),
+                    port: info.get_port(),
+                });
+            }
+        }
+    }
+}
+
+/// Endpoints via the local mdns-sd daemon (fallback when the adb mDNS
+/// backend is unhealthy). Bounded by `deadline`; unfiltered by IP for
+/// the same reason as [`parse_mdns_endpoints`].
+pub fn native_mdns_endpoints(deadline: Duration) -> Vec<Endpoint> {
+    native_mdns_browse(deadline)
+        .into_iter()
+        .filter(|s| s.kind == ServiceKind::Connect)
+        .map(|s| Endpoint {
+            host: s.host,
+            port: s.port,
+        })
+        .collect()
+}
+
+/// Everything the phone-side mDNS currently advertises: `adb mdns
+/// services` plus a native browse, merged and deduped. Pairing services
+/// sort first — they only exist while the phone's pairing dialog is
+/// open, so they are the fleeting, actionable ones. Works without any
+/// configured phone.
+pub fn discover_services(adb: Option<&Path>, deadline: Duration) -> Vec<DiscoveredService> {
+    let mut found = Vec::new();
+    if let Some(adb) = adb {
+        let out = run_adb(adb, &["mdns", "services"]).unwrap_or_default();
+        found.extend(parse_mdns_services(&out));
+    }
+    found.extend(native_mdns_browse(deadline));
+    found.sort_by(|a, b| {
+        (a.kind, &a.host, a.port, &a.name).cmp(&(b.kind, &b.host, b.port, &b.name))
+    });
+    found.dedup_by(|a, b| a.kind == b.kind && a.host == b.host && a.port == b.port);
     found
 }
 
@@ -152,7 +255,8 @@ pub fn pair(adb: &Path, ip: &str, port: u16, code: &str) -> Result<String> {
 /// `adb connect host:port`, then verify it reached `device` state
 /// (an open-but-wrong port parks as `offline` and is rejected).
 /// Disconnects on failure so zombie entries do not accumulate.
-fn try_connect(adb: &Path, host: &str, port: u16) -> Result<Option<String>> {
+/// `Ok(None)` = endpoint answered but never became a usable device.
+pub fn connect_endpoint(adb: &Path, host: &str, port: u16) -> Result<Option<String>> {
     let target = format!("{host}:{port}");
     run_adb(adb, &["connect", &target])?;
     std::thread::sleep(Duration::from_secs(2));
@@ -163,6 +267,27 @@ fn try_connect(adb: &Path, host: &str, port: u16) -> Result<Option<String>> {
             Ok(None)
         }
     }
+}
+
+/// The cheap candidate tier shared by the interactive connect flow and
+/// background auto-discovery: cached ports on the configured host plus
+/// every mDNS-advertised endpoint (the phone may live on another
+/// interface than deviceHost).
+fn mdns_candidates(adb: &Path, cfg: &Config) -> Vec<Endpoint> {
+    let mut candidates: Vec<Endpoint> = Vec::new();
+    if !cfg.device_host.is_empty() {
+        let host = cfg.device_host.clone();
+        candidates.extend(portcache::load().into_iter().map(|port| Endpoint {
+            host: host.clone(),
+            port,
+        }));
+    }
+    let mdns_out = run_adb(adb, &["mdns", "services"]).unwrap_or_default();
+    candidates.extend(parse_mdns_endpoints(&mdns_out));
+    candidates.extend(native_mdns_endpoints(Duration::from_secs(3)));
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
 }
 
 /// The full connect flow: existing device → cached port → mDNS →
@@ -179,20 +304,7 @@ pub fn connect_phone(adb: &Path, cfg: &Config, allow_scan: bool) -> Result<Optio
 
     let _ = run_adb(adb, &["disconnect"]);
 
-    // Tier 1 + 2: cached ports on the configured host, plus every
-    // mDNS-advertised endpoint (the phone may live on another interface).
-    let mut candidates: Vec<Endpoint> = portcache::load()
-        .into_iter()
-        .map(|port| Endpoint {
-            host: host.clone(),
-            port,
-        })
-        .collect();
-    let mdns_out = run_adb(adb, &["mdns", "services"]).unwrap_or_default();
-    candidates.extend(parse_mdns_endpoints(&mdns_out));
-    candidates.extend(native_mdns_endpoints(Duration::from_secs(3)));
-    candidates.sort_unstable();
-    candidates.dedup();
+    let candidates = mdns_candidates(adb, cfg);
     crate::log::write(&format!(
         "candidates from cache+mdns: {}",
         candidates
@@ -203,7 +315,7 @@ pub fn connect_phone(adb: &Path, cfg: &Config, allow_scan: bool) -> Result<Optio
     ));
 
     for ep in &candidates {
-        if let Some(serial) = try_connect(adb, &ep.host, ep.port)? {
+        if let Some(serial) = connect_endpoint(adb, &ep.host, ep.port)? {
             portcache::save(&[ep.port])?;
             return Ok(Some(serial));
         }
@@ -221,7 +333,7 @@ pub fn connect_phone(adb: &Path, cfg: &Config, allow_scan: bool) -> Result<Optio
                 cfg.port_min, cfg.port_max
             ));
             for port in scanner::scan_open_ports_blocking(&host, cfg.port_min, cfg.port_max) {
-                if let Some(serial) = try_connect(adb, &host, port)? {
+                if let Some(serial) = connect_endpoint(adb, &host, port)? {
                     portcache::save(&[port])?;
                     return Ok(Some(serial));
                 }
@@ -234,12 +346,35 @@ pub fn connect_phone(adb: &Path, cfg: &Config, allow_scan: bool) -> Result<Optio
     Ok(None)
 }
 
+/// Background auto-discovery: connect to any visible phone via the
+/// cheap candidate tier only — mDNS + port cache, never the full port
+/// scan, and no blanket `adb disconnect` touching other jobs' state.
+/// `Ok(None)` covers both "already connected" and "nothing found";
+/// callers stay quiet either way.
+pub fn discover_and_connect(adb: &Path, cfg: &Config) -> Result<Option<(String, Endpoint)>> {
+    if connected_device(adb)?.is_some() {
+        return Ok(None);
+    }
+    for ep in mdns_candidates(adb, cfg) {
+        if let Some(serial) = connect_endpoint(adb, &ep.host, ep.port)? {
+            portcache::save(&[ep.port])?;
+            return Ok(Some((serial, ep)));
+        }
+    }
+    Ok(None)
+}
+
 /// Is a scrcpy.exe process already running?
 pub fn scrcpy_running() -> bool {
-    let Ok(out) = Command::new("tasklist.exe")
-        .args(["/FI", "IMAGENAME eq scrcpy.exe", "/FO", "CSV", "/NH"])
-        .output()
-    else {
+    let mut cmd = Command::new("tasklist.exe");
+    cmd.args(["/FI", "IMAGENAME eq scrcpy.exe", "/FO", "CSV", "/NH"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(out) = cmd.output() else {
         return false;
     };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -444,5 +579,30 @@ mod tests {
         );
         // pairing services must never appear
         assert!(!eps.iter().any(|e| e.port == 36623));
+    }
+
+    #[test]
+    fn parses_mdns_services_both_kinds() {
+        let out = "List of discovered mdns services\r\n\
+            \tadb-XXX\t_adb-tls-connect._tcp\t12512\t192.168.1.5:12512\r\n\
+            \tadb-YYY\t_adb-tls-pairing._tcp\t36623\t192.168.1.5:36623\r\n";
+        let svcs = parse_mdns_services(out);
+        assert_eq!(svcs.len(), 2);
+        assert_eq!(svcs[0].kind, ServiceKind::Connect);
+        assert_eq!(svcs[0].name, "adb-XXX");
+        assert_eq!(svcs[1].kind, ServiceKind::Pairing);
+        assert_eq!(svcs[1].host, "192.168.1.5");
+        assert_eq!(svcs[1].port, 36623);
+        // discover_services sorts pairing first: it is the fleeting,
+        // actionable service (only visible while the pairing dialog is up)
+        let mut sorted = svcs;
+        sorted.sort_by_key(|s| s.kind);
+        assert_eq!(sorted[0].kind, ServiceKind::Pairing);
+    }
+
+    #[test]
+    fn mdns_services_reject_non_ip_tail() {
+        let out = "\tadb-ZZZ\t_adb-tls-pairing._tcp\t36623\tAndroid.local:36623\r\n";
+        assert!(parse_mdns_services(out).is_empty());
     }
 }

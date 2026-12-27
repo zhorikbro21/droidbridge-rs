@@ -12,7 +12,7 @@ use crate::config::Config;
 pub fn run_pair() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([330.0, 240.0])
+            .with_inner_size([400.0, 430.0])
             .with_title("DroidBridge — Pair device"),
         ..Default::default()
     };
@@ -51,10 +51,14 @@ struct PairApp {
     code: String,
     busy: bool,
     result: String,
+    search_busy: bool,
+    found: Vec<adb::DiscoveredService>,
 }
 
 thread_local! {
-    static PAIR_RESULT: std::cell::RefCell<Option<String>> =
+    static RESULT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static SEARCH_RESULT: std::cell::RefCell<Option<Vec<adb::DiscoveredService>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -90,7 +94,7 @@ impl eframe::App for PairApp {
                     let repaint_ctx = ctx.clone();
                     std::thread::spawn(move || {
                         let out = pair_blocking(&ip, &port, &code);
-                        PAIR_RESULT.with(|r| *r.borrow_mut() = Some(out));
+                        RESULT.with(|r| *r.borrow_mut() = Some(out));
                         repaint_ctx.request_repaint();
                     });
                 }
@@ -100,14 +104,108 @@ impl eframe::App for PairApp {
             });
             if self.busy {
                 ui.spinner();
-                if let Some(res) = PAIR_RESULT.with(|r| r.borrow_mut().take()) {
-                    self.busy = false;
-                    self.result = res;
-                }
+            }
+            // consume finished background results (pair / direct connect)
+            if let Some(res) = RESULT.with(|r| r.borrow_mut().take()) {
+                self.busy = false;
+                self.result = res;
             }
             if !self.result.is_empty() {
                 ui.add_space(6.0);
                 ui.label(&self.result);
+            }
+
+            // ---- search --------------------------------------------------
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.search_busy, egui::Button::new("Search"))
+                    .on_hover_text(
+                        "Find the phone on Wi-Fi via mDNS: fills IP/port for pairing, \
+                         or connects directly if the phone is already paired",
+                    )
+                    .clicked()
+                {
+                    self.search_busy = true;
+                    self.found.clear();
+                    self.result.clear();
+                    let repaint_ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let cfg = Config::load_or_create().unwrap_or_default();
+                        let adb_path = adb::resolve_adb(&cfg);
+                        let services = adb::discover_services(
+                            adb_path.as_deref(),
+                            std::time::Duration::from_secs(6),
+                        );
+                        SEARCH_RESULT.with(|r| *r.borrow_mut() = Some(services));
+                        repaint_ctx.request_repaint();
+                    });
+                }
+                if self.search_busy {
+                    ui.spinner();
+                    ui.label("searching (mDNS, up to 6 s)…");
+                }
+            });
+            // search finished: a lone pairing service fills the fields itself
+            if let Some(services) = SEARCH_RESULT.with(|r| r.borrow_mut().take()) {
+                self.search_busy = false;
+                self.found = services;
+                let pairing: Vec<_> = self
+                    .found
+                    .iter()
+                    .filter(|s| s.kind == adb::ServiceKind::Pairing)
+                    .collect();
+                if pairing.len() == 1 {
+                    self.ip = pairing[0].host.clone();
+                    self.port = pairing[0].port.to_string();
+                    self.result = "Phone found — enter the 6-digit code and press Pair".into();
+                } else if self.found.is_empty() {
+                    self.result =
+                        "Nothing found — is the phone on Wi-Fi with Wireless debugging on?".into();
+                } else {
+                    self.result.clear();
+                }
+            }
+            if !self.found.is_empty() {
+                egui::ScrollArea::vertical()
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        for svc in &self.found {
+                            ui.horizontal(|ui| match svc.kind {
+                                adb::ServiceKind::Pairing => {
+                                    let label = format!("Pairing: {}:{}", svc.host, svc.port);
+                                    if ui
+                                        .small_button(label)
+                                        .on_hover_text("Fill IP/port, then enter the 6-digit code")
+                                        .clicked()
+                                    {
+                                        self.ip = svc.host.clone();
+                                        self.port = svc.port.to_string();
+                                        self.result =
+                                            "IP/port filled — enter the code and press Pair".into();
+                                    }
+                                }
+                                adb::ServiceKind::Connect => {
+                                    let label = format!("Connectable: {}:{}", svc.host, svc.port);
+                                    if ui
+                                        .small_button(label)
+                                        .on_hover_text("Connect right now, no pairing code needed")
+                                        .clicked()
+                                    {
+                                        let (host, port) = (svc.host.clone(), svc.port);
+                                        let repaint_ctx = ctx.clone();
+                                        std::thread::spawn(move || {
+                                            let out = connect_from_search(&host, port);
+                                            RESULT.with(|r| *r.borrow_mut() = Some(out));
+                                            repaint_ctx.request_repaint();
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    });
             }
         });
     }
@@ -130,6 +228,24 @@ fn pair_blocking(ip: &str, port: &str, code: &str) -> String {
     }
 }
 
+/// Direct `adb connect` from a Search result, caching the port so the
+/// tray's auto-flows find it later.
+fn connect_from_search(host: &str, port: u16) -> String {
+    let cfg = Config::load_or_create().unwrap_or_default();
+    let Some(adb_path) = adb::resolve_adb(&cfg) else {
+        return "adb.exe not found - set adbPath in Settings".into();
+    };
+    match adb::connect_endpoint(&adb_path, host, port) {
+        Ok(Some(serial)) => {
+            let _ = crate::portcache::save(&[port]);
+            crate::log::write(&format!("search: connected {serial} via {host}:{port}"));
+            format!("Connected: {serial} — you can close this and press Mirror")
+        }
+        Ok(None) => format!("{host}:{port} answered but never reached device state"),
+        Err(e) => format!("Failed: {e}"),
+    }
+}
+
 // --------------------------------------------------------------- settings ---
 
 struct SettingsApp {
@@ -142,6 +258,7 @@ struct SettingsApp {
     wait_for_wifi_seconds: String,
     bt_trigger_enabled: bool,
     scrcpy_on_connect: bool,
+    auto_discovery: bool,
     saved: String,
     task_busy: bool,
     task_status: String,
@@ -178,6 +295,7 @@ impl From<Config> for SettingsApp {
             wait_for_wifi_seconds: c.wait_for_wifi_seconds.to_string(),
             bt_trigger_enabled: c.bt_trigger_enabled,
             scrcpy_on_connect: c.scrcpy_on_connect,
+            auto_discovery: c.auto_discovery,
             saved: String::new(),
             task_busy: false,
             task_status: if crate::installer::is_installed() {
@@ -224,6 +342,9 @@ impl eframe::App for SettingsApp {
                 ui.end_row();
                 ui.label("Mirror (scrcpy) automatically on every connect:");
                 ui.checkbox(&mut self.scrcpy_on_connect, "");
+                ui.end_row();
+                ui.label("Discover phone in background (mDNS):");
+                ui.checkbox(&mut self.auto_discovery, "");
                 ui.end_row();
             });
             ui.add_space(6.0);
@@ -290,6 +411,7 @@ impl SettingsApp {
             wait_for_wifi_seconds: self.wait_for_wifi_seconds.trim().parse()?,
             bt_trigger_enabled: self.bt_trigger_enabled,
             scrcpy_on_connect: self.scrcpy_on_connect,
+            auto_discovery: self.auto_discovery,
         })
     }
 }

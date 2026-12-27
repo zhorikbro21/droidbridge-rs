@@ -43,16 +43,22 @@ And nothing reconnects for you when the phone comes back into range.
   (Settings), the mirror window opens by itself whenever the phone appears —
   at most 2 tries per appearance, and a manually closed mirror stays closed
   until the phone leaves and returns.
+- **Call operator** (`--call-operator` or the tray item): voice-call bridge
+  for an already connected phone — a Python/Tk desktop UI plus a small
+  Android call-audio helper (bundled with the installer and the portable
+  zip). See `call_operator/README.md`.
 - **Native**: single exe, instant start, single-digit memory footprint.
 
 | Capability | Status |
 |---|---|
 | Config (PS-compatible `config.json`) | ✅ |
 | Port cache + mDNS + range scan | ✅ |
+| Background auto-discovery (tray, mDNS + port cache) | ✅ |
 | Headless `--connect` / `--mirror` / `--bt-check` | ✅ |
 | Rotating log (`droidbridge.log`) | ✅ |
 | Tray icon + menu (single instance, double-click = Mirror) | ✅ |
-| Settings / Pair dialogs | ✅ |
+| Settings / Pair dialogs with **Search** (mDNS autodetect) | ✅ |
+| Call operator (voice bridge, experimental) | ✅ |
 
 ## How it works
 
@@ -90,7 +96,11 @@ Friend-ready setup takes five minutes:
 1. Unpack, run `droidbridge_rs.exe` — Settings opens on first run.
 2. Enter your phone's IP (Tailscale IP recommended).
 3. Pair once: phone → *Wireless debugging → Pair device with pairing
-   code*, enter IP/port/code in the **Pair device** dialog.
+   code*, enter IP/port/code in the **Pair device** dialog — or press
+   **Search**: with the pairing-code dialog open on the phone, it finds
+   the phone over mDNS and fills in IP/port itself (you only type the
+   6-digit code). If the phone is already paired and just keeps Wireless
+   debugging on, Search can connect directly — no code needed.
 4. In Settings, press **Install task** — from now on the phone
    reconnecting via Bluetooth auto-connects ADB within seconds.
 
@@ -156,6 +166,7 @@ DroidBridge, droidbridge-rs picks up the same file.
 | `waitForWifiSeconds` | how long to wait for the network after a BT connect |
 | `btTriggerEnabled` | whether the BT scheduled task is registered |
 | `scrcpyOnConnect` | launch scrcpy automatically after every connect |
+| `autoDiscovery` | tray re-discovers the phone in the background every 30 s (mDNS + port cache, no full port scan); default on |
 
 ## Tailscale / VPN users
 
@@ -181,7 +192,9 @@ event trigger costs nothing — no process, no polling, no battery.
 **Do I need to re-pair after phone reboot?**
 No. Pairing keys are persistent. You only need to re-enable *Wireless
 debugging* after a reboot (Android turns it off), and the port may change —
-droidbridge will find it again.
+droidbridge will find it again. With `autoDiscovery` (default on) the tray
+also re-finds the phone on its own every 30 s whenever it shows up on a
+new network path — no manual Connect needed.
 
 **Is the port scan dangerous?**
 It connects to TCP ports of a single host you configured (your own phone) in
