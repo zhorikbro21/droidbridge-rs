@@ -24,7 +24,7 @@ jobs:
       - name: Build (release)
         run: cargo build --release --verbose
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           architecture: x64
